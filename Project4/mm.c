@@ -20,11 +20,18 @@ team_t team = {
 // 매크로
 #define WSIZE       4               // word  = 4B                      
 #define DSIZE       8               // d-word = 8B (정렬 단위)         
-#define CHUNKSIZE   (1 << 10)       // 첫 힙 확장량 1 KiB              
+#ifndef CHUNKSIZE
+#define CHUNKSIZE 128
+#endif
 #define SPLIT_THRESH  (3 * DSIZE)   // 현재 자투리가 24B 이하면 split 안 함
-#define EXTEND_MULT   2 
+#ifndef EXTEND_MULT
+#define EXTEND_MULT 4
+#endif
+#if CHUNKSIZE < 24 || CHUNKSIZE % 8 != 0 || EXTEND_MULT < 1
+#error "Choose an aligned chunk of at least 24 bytes and a positive multiplier"
+#endif
 
-#define LISTS       18              // segregated bin 개수              
+#define LISTS       32              // segregated bin 개수
 #define MINBLK      24              // free 블록 최소 크기(헤더+푸터+ptr*2) 
 
 /* ALIGN 매크로: 8B 정렬 보장 */
@@ -48,6 +55,9 @@ team_t team = {
 #define PRED_PTR(bp)   (*(void **)((char *)(bp) + WSIZE)) /* 이전 free 블록 */
 
 // 전역 변수
+_Static_assert(LISTS <= 32 && sizeof(unsigned) == 4, "bin masks require 32-bit unsigned");
+static unsigned uniform_bins;
+static unsigned occupied;
 static void** seg_list;   // 각 bin의 헤드 포인터                
 static char* heap_lo;   // prologue payload 포인터             
 static char  *heap_base;     // ← 힙의 절대 시작 주소
@@ -86,13 +96,11 @@ static void byte_move(void *dst, const void *src, size_t n)
 // list_index – 요청 크기를 만족하는 bin 번호 계산                                 
 static inline int list_index(size_t sz)
 {
-    int idx = 0;
-    size_t cap = 16;                 // 첫 구간의 상한은 16바이트
-    while (idx < LISTS - 1 && sz > cap) {
-        cap <<= 1;                   // 16,32,64,128…
-        idx++;
-    }
-    return idx;
+    // 최소 블록은 24바이트다. 2의 거듭제곱 사이를 두 구간으로 나눈다.
+    unsigned key = (unsigned)sz - 1;
+    int exponent = 31 - __builtin_clz(key);
+    int idx = 2 * (exponent - 4) + ((key >> (exponent - 1)) & 1u);
+    return idx < LISTS ? idx : LISTS - 1;
 }
 
 
@@ -101,11 +109,18 @@ static void insert_node(void* bp)
 {
     int idx = list_index(GET_SIZE(HDRP(bp)));
 
+    // 크기가 섞인 구간은 비었다가 다시 채워질 때까지 전체 탐색한다.
+    if (!seg_list[idx])
+        uniform_bins |= 1u << idx;
+    else if (GET_SIZE(HDRP(seg_list[idx])) != GET_SIZE(HDRP(bp)))
+        uniform_bins &= ~(1u << idx);
+
     SUCC_PTR(bp) = seg_list[idx]; /* 기존 헤드를 succ 로 연결 */
     PRED_PTR(bp) = NULL;
     if (seg_list[idx])
         PRED_PTR(seg_list[idx]) = bp; /* 새 블록을 bin 헤드로 */
     seg_list[idx] = bp;
+    occupied |= 1u << idx;
 }
 
 // remove_node:  free 블록을 리스트에서 제거
@@ -120,6 +135,7 @@ static void remove_node(void* bp)
     else      seg_list[idx] = next; /* 헤드 노드    */
 
     if (next) PRED_PTR(next) = prev;
+    if (!seg_list[idx]) occupied &= ~(1u << idx);
 }
 
 // coalesce – 경계태그 병합 (prev 가 prologue 일 때 가드 포함)  
@@ -170,11 +186,16 @@ static void* extend_heap(size_t words)
     char* bp = mem_sbrk(bytes);
     if ((long)bp == -1) return NULL;
 
-    PUT(HDRP(bp), PACK(bytes, 0)); /* 새 free 블록 헤더/푸터 및 새로운 epilogue 생성 */
+    // 새 영역은 힙 끝에 있으므로 바로 앞 블록만 병합 대상이다.
+    if (!GET_ALLOC(bp - DSIZE)) {
+        bp = PREV_BLK(bp);
+        remove_node(bp);
+        bytes += GET_SIZE(HDRP(bp));
+    }
+    PUT(HDRP(bp), PACK(bytes, 0));
     PUT(FTRP(bp), PACK(bytes, 0));
-    PUT(HDRP(NEXT_BLK(bp)), PACK(0, 1));      // new epilogue 
-
-    return coalesce(bp);
+    PUT(HDRP(NEXT_BLK(bp)), PACK(0, 1));
+    return bp;
 }
 
 // find_fit: best‑fit 탐색                           
@@ -183,7 +204,13 @@ static void* find_fit(size_t asize)
     void* best_bp = NULL;
     size_t best_sur = (size_t)-1;   // 최소 여유 공간을 추적 (init to ∞)
 
-    for (int i = list_index(asize); i < LISTS; i++) {
+    unsigned candidates = occupied & (~0u << list_index(asize));
+    for (; candidates; candidates &= candidates - 1) {
+        int i = __builtin_ctz(candidates);
+        if (seg_list[i] && (uniform_bins & (1u << i))) {
+            if (GET_SIZE(HDRP(seg_list[i])) >= asize) return seg_list[i];
+            continue;
+        }
         for (void* bp = seg_list[i]; bp; bp = SUCC_PTR(bp)) {
             size_t csz = GET_SIZE(HDRP(bp));
             if (csz >= asize) {
@@ -207,7 +234,7 @@ static void* find_fit(size_t asize)
 static void* place(void* bp, size_t asize)
 {
     size_t freeSize = GET_SIZE(HDRP(bp));
-    remove_node(bp);                           // delList → remove_node
+    // 호출자가 리스트에서 분리한 블록을 전달한다.
 
     // 남는 공간이 너무 작으면 통째 사용
     if (freeSize - asize <= SPLIT_THRESH) {
@@ -251,6 +278,8 @@ int mm_init(void)
 
     heap_base = (char *)base;   /* 최초 sbrk가 곧 heap-lo 이므로 저장 */
     /* 힙에 생긴 공간을 전역 포인터가 가리키도록 한다. */
+    uniform_bins = 0;
+    occupied = 0;
     seg_list = (void **)base;
 
     /* 모든 bin 헤드를 NULL 로 초기화 → 각 free-list 비어 있음 */
@@ -269,7 +298,10 @@ int mm_init(void)
     heap_lo = pro + 2*WSIZE;
 
     /* 3) 초기 힙 확장 */
-    return extend_heap(CHUNKSIZE / WSIZE) ? 0 : -1;
+    void *initial = extend_heap(CHUNKSIZE / WSIZE);
+    if (!initial) return -1;
+    insert_node(initial);
+    return 0;
 }
 
 // mm_malloc
@@ -281,8 +313,9 @@ void* mm_malloc(size_t size)
     if (asize < MINBLK) asize = MINBLK; /* 최소 블록 크기 보장 */
 
     void* bp = find_fit(asize); /* 1) free‑list 에서 best fit 탐색 */
-    if (!bp) { /* 2) 실패 시 힙 확장 */
-        // size_t ext = (asize > CHUNKSIZE) ? asize : CHUNKSIZE;
+    if (bp) {
+        remove_node(bp);
+    } else {
         size_t base = CHUNKSIZE;
         if (asize > CHUNKSIZE) base *= EXTEND_MULT;
         size_t ext = (asize > base) ? asize : base;
