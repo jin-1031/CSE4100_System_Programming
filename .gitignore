@@ -1,0 +1,9 @@
+*.o
+Project1/testlib
+Project2/myshell
+Project3/*/stockserver
+Project3/*/stockclient
+Project3/*/multiclient
+*.bak
+Project2/shellex
+Project4/mdriver
