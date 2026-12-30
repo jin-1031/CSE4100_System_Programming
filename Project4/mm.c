@@ -87,7 +87,7 @@ static void byte_move(void *dst, const void *src, size_t n)
 static inline int list_index(size_t sz)
 {
     int idx = 0;
-    size_t cap = 16;                 // 첫 bin 16~31B 
+    size_t cap = 16;                 // 첫 구간의 상한은 16바이트
     while (idx < LISTS - 1 && sz > cap) {
         cap <<= 1;                   // 16,32,64,128…
         idx++;
@@ -126,7 +126,7 @@ static void remove_node(void* bp)
 static void* coalesce(void* bp)
 {
     size_t prev_alloc = 1;
-    if (HDRP(bp) - DSIZE >= (void *)heap_base)              /* prologue 직전 접근 방지 */
+    if (HDRP(bp) - DSIZE >= heap_base)              /* prologue 직전 접근 방지 */
         prev_alloc = GET_ALLOC(FTRP(PREV_BLK(bp)));
 
     size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLK(bp)));
@@ -196,12 +196,11 @@ static void* find_fit(size_t asize)
                 }
             }
         }
-        /* 첫 번째로 후보(best_bp)가 나온 bin 이후의 bin은 모두 블록 크기가 더 큼 →
-           surplus는 0보다 커질 뿐이므로, 이미 surplus==0이면 탐색 종료 */
-        if (best_sur == 0)
-            break;
+        // 이후 구간의 모든 블록은 현재 후보보다 크다.
+        if (best_bp)
+            return best_bp;
     }
-    return best_bp;  // NULL이면 확장 필요 
+    return NULL;
 }
 
 // place: free 블록을 요청 크기로 배치/분할  
