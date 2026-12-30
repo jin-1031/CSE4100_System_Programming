@@ -7,6 +7,7 @@
 #include <string.h>
 
 #define MAXLINE       8192   // 최대 메시지 크기
+static int quiet;
 #define QUEUE_SIZE    500    // 큐(중간 버퍼) 크기
 #define WORKER_COUNT  50     // 워커 스레드 개수
 #define MAX_CONN_FD   FD_SETSIZE  // 클라이언트 수 제한
@@ -42,6 +43,7 @@ static conn_queue_t conn_queue;
 static char client_ip[MAX_CONN_FD][MAXLINE];
 static char client_port[MAX_CONN_FD][MAXLINE];
 static int active_clients = 0; // 현재 활성 클라이언트 수
+static pthread_mutex_t client_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t sigint_flag = 0;
 static int listen_fd;
 
@@ -224,12 +226,14 @@ int perform_trade(int id, int qty, int is_buy, char *resp_buf) {
 
 // 클라이언트 연결 종료 시 호출
 void close_client(int connfd) {
+    pthread_mutex_lock(&client_lock);
     active_clients--;
     // printf("Disconnected from (%s, %s)\n", client_ip[connfd], client_port[connfd]);
     Close(connfd);
     if (active_clients == 0 && !sigint_flag) {
         save_stock_data("stock.txt");
     }
+    pthread_mutex_unlock(&client_lock);
 }
 
 // 클라이언트 요청 처리 함수 (Worker 스레드에서 호출)
@@ -242,7 +246,7 @@ void process_client(int connfd) {
         ssize_t n = Rio_readlineb(&rio, recv_buf, MAXLINE);
         if (n <= 0) break;
 
-        printf("server received %zd bytes\n", n);
+        if (!quiet) printf("server received %zd bytes\n", n);
         recv_buf[strcspn(recv_buf, "\r\n")] = '\0';
         if (recv_buf[0] == '\0') continue; // 빈 줄 무시
 
@@ -325,6 +329,7 @@ void *worker_thread(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    quiet = getenv("STOCK_QUIET") != NULL;
     if (argc != 2) {
         fprintf(stderr, "Usage: %s <port>\n", argv[0]);
         exit(1);
@@ -350,7 +355,9 @@ int main(int argc, char **argv) {
             else unix_error("Accept error");
         }
         Getnameinfo((SA *)&client_addr, client_len, client_ip[connfd], MAXLINE, client_port[connfd], MAXLINE, 0);
+        pthread_mutex_lock(&client_lock);
         active_clients++;
+        pthread_mutex_unlock(&client_lock);
         printf("Connected to (%s, %s)\n", client_ip[connfd], client_port[connfd]);
         enqueue(&conn_queue, connfd);
     }

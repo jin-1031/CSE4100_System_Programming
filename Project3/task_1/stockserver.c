@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define MAXLINE 8192
+static int quiet;
 
 // 이진 탐색 트리에 저장할 주식 정보 노드
 typedef struct StockNode {
@@ -265,7 +266,7 @@ void process_client_command(int connfd) {
         return;
     }
 
-    printf("server received %zd bytes\n", n);
+    if (!quiet) printf("server received %zd bytes\n", n);
     request_buffer[strcspn(request_buffer, "\r\n")] = '\0';
     if (request_buffer[0] == '\0') return;
 
@@ -340,6 +341,7 @@ void process_client_command(int connfd) {
 }
 
 int main(int argc, char** argv) {
+    quiet = getenv("STOCK_QUIET") != NULL;
     int connfd, sockfd, nready;
     struct sockaddr_storage client_addr;
     socklen_t client_len;
