@@ -4,8 +4,8 @@ import argparse
 import random
 
 
-def generate(index):
-    rng = random.Random(1250 + index)
+def generate(index, seed=1250):
+    rng = random.Random(seed + index)
     bounds = [(64, 128), (64, 4096), (4096, 8192)][index % 3]
 
     def size():
@@ -35,7 +35,9 @@ def generate(index):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path)
-    directory = parser.parse_args().destination
+    parser.add_argument("--seed", type=int, default=1250)
+    args = parser.parse_args()
+    directory = args.destination
     directory.mkdir()
     for i in range(12):
-        (directory / f'rng{i}.rep').write_text(generate(i), encoding='ascii')
+        (directory / f'rng{i}.rep').write_text(generate(i, args.seed), encoding='ascii')

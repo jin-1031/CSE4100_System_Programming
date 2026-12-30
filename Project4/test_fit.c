@@ -20,7 +20,7 @@ int main(void)
     /* Keep all guards and test blocks in one extent regardless of growth policy. */
     mm_free(block(4096));
 
-    /* Total block sizes 72, 88 and 112 share a bin. 160 is in the next. */
+    /* 72 and 88 share a bin. 112 and 160 fall in larger bins. */
     void *small = block(64);
     block(128);
     void *best = block(80);
