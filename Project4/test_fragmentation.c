@@ -6,18 +6,21 @@ static void check_space(void)
 {
     unsigned bytes = 0, count = 0, listed = 0, nodes = 0, mask = 0;
     char *p = origin + DSIZE;
+    unsigned previous = PREV_USED;
     while (p < endp) {
         unsigned size = GET_SIZE(HDRP(p));
         assert(size >= MINBLK && size <= (unsigned)(endp - p));
-        assert(GET(HDRP(p)) == GET(FTRP(p)));
+        assert(PREV_FLAG(p) == previous);
+        previous = GET_ALLOC(HDRP(p)) ? PREV_USED : 0;
         if (!GET_ALLOC(HDRP(p))) {
+            assert(GET(FTRP(p)) == size);
             assert(GET_ALLOC(HDRP(NEXT_BLK(p))));
             bytes += size;
             ++count;
         }
         p += size;
     }
-    assert(p == endp && GET(HDRP(p)) == PACK(0, 1));
+    assert(p == endp && GET(HDRP(p)) == PACK(0, 1 | previous));
     int bins = seg_list == &first_list ? 1 : LISTS;
     for (int i = 0; i < bins; ++i) {
         void *prev = NULL;
@@ -34,10 +37,42 @@ static void check_space(void)
     assert(mask == occupied && short_count == (bins == 1 ? count : 0));
 }
 
+// Fill the former footer word and exercise all four neighbour combinations.
+static void check_payload(void)
+{
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        mem_reset_brk();
+        int rc = mm_init();
+        assert(rc == 0);
+        void *left = mm_malloc(28);
+        unsigned char *mid = mm_malloc(28);
+        void *right = mm_malloc(28);
+        void *guard = mm_malloc(28);
+        assert(left && mid && right && guard);
+        assert(GET_SIZE(HDRP(mid)) == 32);
+        assert(NEXT_BLK(mid) == left && NEXT_BLK(right) == (char *)mid);
+        memset(mid, 0xa5, 28);
+        if (mask & 1) mm_free(left);
+        if (mask & 2) mm_free(right);
+        check_space();
+        unsigned char *grown = mm_realloc(mid, mask == 3 ? 92 : 60);
+        assert(grown);
+        for (unsigned i = 0; i < 28; ++i) assert(grown[i] == 0xa5);
+        check_space();
+        if (!(mask & 1)) mm_free(left);
+        if (!(mask & 2)) mm_free(right);
+        mm_free(grown);
+        mm_free(guard);
+        check_space();
+        assert(space == (unsigned)(endp - origin) - DSIZE);
+    }
+}
+
 int main(void)
 {
     static void *blocks[128];
     mem_init();
+    check_payload();
     for (int pass = 0; pass < 3; ++pass) {
         mem_reset_brk();
         int rc = mm_init();
