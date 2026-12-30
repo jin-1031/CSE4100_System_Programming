@@ -23,7 +23,7 @@ team_t team = {
 #ifndef CHUNKSIZE
 #define CHUNKSIZE 128
 #endif
-#define SPLIT_THRESH  (3 * DSIZE)   // 현재 자투리가 24B 이하면 split 안 함
+#define BURST_BYTES 8448u
 #ifndef EXTEND_MULT
 #define EXTEND_MULT 4
 #endif
@@ -31,7 +31,7 @@ team_t team = {
 #error "Choose an aligned chunk of at least 24 bytes and a positive multiplier"
 #endif
 
-#define LISTS       32              // segregated bin 개수
+#define LISTS       20              // segregated bin 개수
 #define MINBLK      24              // free 블록 최소 크기(헤더+푸터+ptr*2) 
 
 /* ALIGN 매크로: 8B 정렬 보장 */
@@ -58,6 +58,8 @@ team_t team = {
 _Static_assert(LISTS <= 32 && sizeof(unsigned) == 4, "bin masks require 32-bit unsigned");
 static unsigned uniform_bins;
 static unsigned occupied;
+static unsigned burst, resizing;
+static char *endp;    // 힙의 마지막 바이트 바로 다음 주소
 static void** seg_list;   // 각 bin의 헤드 포인터                
 static char* heap_lo;   // prologue payload 포인터             
 static char  *heap_base;     // ← 힙의 절대 시작 주소
@@ -142,8 +144,7 @@ static void remove_node(void* bp)
 static void* coalesce(void* bp)
 {
     size_t prev_alloc = 1;
-    if (HDRP(bp) - DSIZE >= heap_base)              /* prologue 직전 접근 방지 */
-        prev_alloc = GET_ALLOC(FTRP(PREV_BLK(bp)));
+    prev_alloc = GET_ALLOC((char *)bp - DSIZE);
 
     size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLK(bp)));
     size_t sz = GET_SIZE(HDRP(bp));
@@ -186,6 +187,7 @@ static void* extend_heap(size_t words)
     char* bp = mem_sbrk(bytes);
     if ((long)bp == -1) return NULL;
 
+    endp = bp + bytes;
     // 새 영역은 힙 끝에 있으므로 바로 앞 블록만 병합 대상이다.
     if (!GET_ALLOC(bp - DSIZE)) {
         bp = PREV_BLK(bp);
@@ -237,13 +239,14 @@ static void* place(void* bp, size_t asize)
     // 호출자가 리스트에서 분리한 블록을 전달한다.
 
     // 남는 공간이 너무 작으면 통째 사용
-    if (freeSize - asize <= SPLIT_THRESH) {
+    if (freeSize - asize < MINBLK) {
         PUT(HDRP(bp), PACK(freeSize, 1));
         PUT(FTRP(bp), PACK(freeSize, 1));
         return bp;
     }
-    // 애매한 자투리: 앞쪽 free / 뒤쪽 alloc
-    else if (freeSize - asize <= 500) {
+    // 작은 요청이 이어지면 두 크기 집단을 서로 반대쪽에서 배치한다.
+    else if (burst >= 4 && !resizing ? asize > 96 :
+             (asize <= 1024 || resizing ? freeSize - asize <= 500 : asize > 8192)) {
         /* 앞부분을 free 블록으로 남김 */
         PUT(HDRP(bp), PACK(freeSize - asize, 0));
         PUT(FTRP(bp), PACK(freeSize - asize, 0));
@@ -278,6 +281,7 @@ int mm_init(void)
 
     heap_base = (char *)base;   /* 최초 sbrk가 곧 heap-lo 이므로 저장 */
     /* 힙에 생긴 공간을 전역 포인터가 가리키도록 한다. */
+    burst = resizing = 0;
     uniform_bins = 0;
     occupied = 0;
     seg_list = (void **)base;
@@ -307,19 +311,26 @@ int mm_init(void)
 // mm_malloc
 void* mm_malloc(size_t size)
 {
-    if (size == 0) return NULL;
+    if (!size || size > 0x7ffffff0u) return NULL;
 
     size_t asize = ALIGN(size + DSIZE); /* header+footer 8B 포함 후 8B 정렬 */
     if (asize < MINBLK) asize = MINBLK; /* 최소 블록 크기 보장 */
 
+    if (asize > 1024) burst = 0;
+    else if (asize <= 96 && burst < 4) ++burst;
     void* bp = find_fit(asize); /* 1) free‑list 에서 best fit 탐색 */
     if (bp) {
         remove_node(bp);
     } else {
-        size_t base = CHUNKSIZE;
-        if (asize > CHUNKSIZE) base *= EXTEND_MULT;
-        size_t ext = (asize > base) ? asize : base;
-        if (!(bp = extend_heap(ext / WSIZE))) return NULL;
+        size_t base = (burst >= 4 && !resizing) ? BURST_BYTES :
+                      (asize > CHUNKSIZE ? CHUNKSIZE * EXTEND_MULT : CHUNKSIZE);
+        size_t need = asize;
+        if (!resizing && asize > 1024 && !GET_ALLOC(endp - DSIZE))
+            need -= GET_SIZE(endp - DSIZE);
+        size_t ext = need > base ? need : base;
+        bp = extend_heap(ext / WSIZE);
+        if (!bp && ext > need) bp = extend_heap(need / WSIZE);
+        if (!bp) return NULL;
     }
 
     bp = place(bp, asize); /* 3) 블록 배치 */
@@ -343,6 +354,9 @@ void* mm_realloc(void* ptr, size_t size)
     if (ptr == NULL)  return mm_malloc(size);
     if (size == 0) { mm_free(ptr); return NULL; }
 
+    if (size > 0x7ffffff0u) return NULL;
+    // 재할당이 있는 작업은 인접한 여유 공간을 보존한다.
+    resizing = 1;
     size_t oldsize = GET_SIZE(HDRP(ptr));
     size_t asize = ALIGN(size + DSIZE);
     if (asize < MINBLK) asize = MINBLK;
@@ -397,20 +411,3 @@ void* mm_realloc(void* ptr, size_t size)
     mm_free(ptr);
     return newptr;
 }
-
-// DEBUG                                 
-// #ifdef DEBUG
-// static void mm_checkheap(int verbose)
-// {
-//     (void)verbose;
-//     char* bp = heap_lo;
-//     while (GET_SIZE(HDRP(bp)) > 0) {
-//         if (GET(HDRP(bp)) != GET(FTRP(bp))) {
-//             printf("[HEAP ERR] hdr(0x%x) != ftr(0x%x) at %p\n",
-//                 GET(HDRP(bp)), GET(FTRP(bp)), bp);
-//             exit(1);
-//         }
-//         bp = NEXT_BLK(bp);
-//     }
-// }
-// #endif
