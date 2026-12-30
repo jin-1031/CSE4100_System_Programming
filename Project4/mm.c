@@ -23,7 +23,7 @@ team_t team = {
 #ifndef CHUNKSIZE
 #define CHUNKSIZE 128
 #endif
-#define SPLIT_THRESH  (3 * DSIZE)   // 현재 자투리가 24B 이하면 split 안 함
+#define BURST_BYTES 8192u
 #ifndef EXTEND_MULT
 #define EXTEND_MULT 4
 #endif
@@ -31,8 +31,9 @@ team_t team = {
 #error "Choose an aligned chunk of at least 24 bytes and a positive multiplier"
 #endif
 
-#define LISTS       32              // segregated bin 개수
-#define MINBLK      24              // free 블록 최소 크기(헤더+푸터+ptr*2) 
+#define LISTS       20              // segregated bin 개수
+#define MINBLK 16u  /* 32비트 헤더, 두 링크, 가용 블록 푸터 */
+_Static_assert(sizeof(void *) == WSIZE, "build the allocator with 32-bit pointers");
 
 /* ALIGN 매크로: 8B 정렬 보장 */
 #define ALIGN(sz)   (((sz) + (DSIZE-1)) & ~0x7)
@@ -43,12 +44,29 @@ team_t team = {
 #define PUT(p,v)    (*(unsigned int *)(p) = (v))
 
 #define GET_SIZE(p)  (GET(p) & ~0x7) /* header/footer → size 추출 */
-#define GET_ALLOC(p) (GET(p) & 0x1) /* header/footer → alloc 추출 */
+#define GET_ALLOC(p) (GET(p) & 0x1) /* header → alloc 추출 */
 
 #define HDRP(bp)       ((char *)(bp) - WSIZE) /* header 주소 */
 #define FTRP(bp)       ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE) /* footer 주소 */
 #define NEXT_BLK(bp)   ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE)))
 #define PREV_BLK(bp)   ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
+
+// 두 번째 비트가 0일 때만 앞 블록의 푸터를 읽는다.
+#define PREV_USED 2u
+#define PREV_FLAG(bp) (GET(HDRP(bp)) & PREV_USED)
+
+static inline void mark_used(void *bp, size_t bytes)
+{
+    PUT(HDRP(bp), bytes | PREV_FLAG(bp) | 1u);
+    GET(HDRP((char *)bp + bytes)) |= PREV_USED;
+}
+
+static inline void mark_free(void *bp, size_t bytes)
+{
+    PUT(HDRP(bp), bytes | PREV_FLAG(bp));
+    PUT(FTRP(bp), bytes);
+    GET(HDRP((char *)bp + bytes)) &= ~PREV_USED;
+}
 
 // free-block 내부 prev/next 포인터 (explicit list)
 #define SUCC_PTR(bp)   (*(void **)(bp)) /* 다음 free 블록 */
@@ -58,9 +76,13 @@ team_t team = {
 _Static_assert(LISTS <= 32 && sizeof(unsigned) == 4, "bin masks require 32-bit unsigned");
 static unsigned uniform_bins;
 static unsigned occupied;
+static unsigned largest, space, pressure;
+static char *origin;
+static void *first_list;
+static unsigned short_count;
+static unsigned burst, resizing, holes;
+static char *endp;    // 힙의 마지막 바이트 바로 다음 주소
 static void** seg_list;   // 각 bin의 헤드 포인터                
-static char* heap_lo;   // prologue payload 포인터             
-static char  *heap_base;     // ← 힙의 절대 시작 주소
 
 // 내부 함수 프로토타입
 static int   list_index(size_t sz);
@@ -72,9 +94,6 @@ static void* find_fit(size_t asize);
 static void* place(void* bp, size_t asize);
 static void byte_move(void *dst, const void *src, size_t n);
 
-// #ifdef DEBUG
-// static void  mm_checkheap(int verbose);
-// #endif
 
 // byte_move: memmove 역할 대체
 static void byte_move(void *dst, const void *src, size_t n)
@@ -96,10 +115,12 @@ static void byte_move(void *dst, const void *src, size_t n)
 // list_index – 요청 크기를 만족하는 bin 번호 계산                                 
 static inline int list_index(size_t sz)
 {
-    // 최소 블록은 24바이트다. 2의 거듭제곱 사이를 두 구간으로 나눈다.
+    // 256바이트까지는 두 배씩, 이후에는 각 범위를 두 구간으로 나눈다.
+    if (seg_list == &first_list) return 0;
     unsigned key = (unsigned)sz - 1;
     int exponent = 31 - __builtin_clz(key);
-    int idx = 2 * (exponent - 4) + ((key >> (exponent - 1)) & 1u);
+    if (exponent < 8) return exponent > 4 ? exponent - 4 : 0;
+    int idx = 4 + 2 * (exponent - 8) + ((key >> (exponent - 1)) & 1u);
     return idx < LISTS ? idx : LISTS - 1;
 }
 
@@ -109,6 +130,9 @@ static void insert_node(void* bp)
 {
     int idx = list_index(GET_SIZE(HDRP(bp)));
 
+    if (seg_list == &first_list) ++short_count;
+    ++holes;
+    space += GET_SIZE(HDRP(bp));
     // 크기가 섞인 구간은 비었다가 다시 채워질 때까지 전체 탐색한다.
     if (!seg_list[idx])
         uniform_bins |= 1u << idx;
@@ -128,6 +152,9 @@ static void remove_node(void* bp)
 {
     int idx = list_index(GET_SIZE(HDRP(bp)));
 
+    if (seg_list == &first_list) --short_count;
+    --holes;
+    space -= GET_SIZE(HDRP(bp));
     void* next = SUCC_PTR(bp);
     void* prev = PRED_PTR(bp);
 
@@ -138,40 +165,21 @@ static void remove_node(void* bp)
     if (!seg_list[idx]) occupied &= ~(1u << idx);
 }
 
-// coalesce – 경계태그 병합 (prev 가 prologue 일 때 가드 포함)  
+// 가용 블록의 양쪽 경계 태그를 확인하고 병합한다.
 static void* coalesce(void* bp)
 {
-    size_t prev_alloc = 1;
-    if (HDRP(bp) - DSIZE >= heap_base)              /* prologue 직전 접근 방지 */
-        prev_alloc = GET_ALLOC(FTRP(PREV_BLK(bp)));
-
-    size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLK(bp)));
     size_t sz = GET_SIZE(HDRP(bp));
-
-    if (!prev_alloc && !next_alloc) {                   // 앞뒤 free
-        void* pb = PREV_BLK(bp);
-        void* nb = NEXT_BLK(bp);
-        remove_node(pb);
-        remove_node(nb);
-        sz += GET_SIZE(HDRP(pb)) + GET_SIZE(HDRP(nb));
-        bp = pb;
+    void *next = (char *)bp + sz;
+    if (!PREV_FLAG(bp)) {
+        bp = PREV_BLK(bp);
+        remove_node(bp);
+        sz += GET_SIZE(HDRP(bp));
     }
-    else if (!prev_alloc) {                             // 앞만 free
-        void* pb = PREV_BLK(bp);
-        remove_node(pb);
-        sz += GET_SIZE(HDRP(pb));
-        bp = pb;
+    if (!GET_ALLOC(HDRP(next))) {
+        remove_node(next);
+        sz += GET_SIZE(HDRP(next));
     }
-    else if (!next_alloc) {                             // 뒤만 free
-        void* nb = NEXT_BLK(bp);
-        remove_node(nb);
-        sz += GET_SIZE(HDRP(nb));
-    }
-    // prev & next alloc → merge 없음
-
-    /* 새 header/footer 기록 */
-    PUT(HDRP(bp), PACK(sz, 0));
-    PUT(FTRP(bp), PACK(sz, 0));
+    mark_free(bp, sz);
 
     insert_node(bp); /* 병합된 결과 블록을 free‑list 에 삽입 */
     return bp;
@@ -181,26 +189,51 @@ static void* coalesce(void* bp)
 static void* extend_heap(size_t words)
 {
     size_t bytes = (words & 1) ? (words + 1) * WSIZE : words * WSIZE;
-    if (bytes < MINBLK) bytes = MINBLK;
+    if (bytes < MINBLK && (!endp || PREV_FLAG(endp))) bytes = MINBLK;
 
     char* bp = mem_sbrk(bytes);
     if ((long)bp == -1) return NULL;
 
+    endp = bp + bytes;
     // 새 영역은 힙 끝에 있으므로 바로 앞 블록만 병합 대상이다.
-    if (!GET_ALLOC(bp - DSIZE)) {
+    if (!PREV_FLAG(bp)) {
         bp = PREV_BLK(bp);
         remove_node(bp);
         bytes += GET_SIZE(HDRP(bp));
     }
-    PUT(HDRP(bp), PACK(bytes, 0));
-    PUT(FTRP(bp), PACK(bytes, 0));
-    PUT(HDRP(NEXT_BLK(bp)), PACK(0, 1));
+    PUT(HDRP(endp), 1u);
+    mark_free(bp, bytes);
     return bp;
+}
+
+// 가용 블록이 충분히 쌓이면 힙 끝에 구간별 리스트 헤드를 둔다.
+static void promote(void)
+{
+    unsigned bytes = LISTS * sizeof(void *) + DSIZE;
+    char *base = mem_sbrk(bytes);
+    if (base == (void *)-1) return;
+    PUT(HDRP(base), bytes | PREV_FLAG(base) | 1u);
+    endp = base + bytes;
+    PUT(HDRP(endp), PREV_USED | 1u);
+    seg_list = (void **)base;
+    for (int i = 0; i < LISTS; ++i) seg_list[i] = NULL;
+    // insert_node가 각 블록의 크기를 다시 합산한다.
+    occupied = uniform_bins = short_count = space = holes = 0;
+    // 기존에 먼저 해제된 블록부터 재삽입해 동률일 때의 순서를 유지한다.
+    void *node = first_list;
+    while (SUCC_PTR(node)) node = SUCC_PTR(node);
+    while (node) {
+        void *prev = PRED_PTR(node);
+        insert_node(node);
+        node = prev;
+    }
+    first_list = NULL;
 }
 
 // find_fit: best‑fit 탐색                           
 static void* find_fit(size_t asize)
 {
+    if (short_count >= 8) promote();
     void* best_bp = NULL;
     size_t best_sur = (size_t)-1;   // 최소 여유 공간을 추적 (init to ∞)
 
@@ -230,74 +263,219 @@ static void* find_fit(size_t asize)
     return NULL;
 }
 
+static int place_at_back(size_t size, size_t left)
+{
+    if (resizing) return left <= 256;
+    if (pressure >= 8u && size >= 3072u) return left < 8192u;
+    if (burst >= 2u) return size > 72u;
+    return size <= 1024 ? left <= 500 : size > 8192;
+}
+
 // place: free 블록을 요청 크기로 배치/분할  
 static void* place(void* bp, size_t asize)
 {
     size_t freeSize = GET_SIZE(HDRP(bp));
     // 호출자가 리스트에서 분리한 블록을 전달한다.
 
-    // 남는 공간이 너무 작으면 통째 사용
-    if (freeSize - asize <= SPLIT_THRESH) {
-        PUT(HDRP(bp), PACK(freeSize, 1));
-        PUT(FTRP(bp), PACK(freeSize, 1));
+    size_t left = freeSize - asize;
+    if (left < MINBLK) {
+        mark_used(bp, freeSize);
         return bp;
     }
-    // 애매한 자투리: 앞쪽 free / 뒤쪽 alloc
-    else if (freeSize - asize <= 500) {
-        /* 앞부분을 free 블록으로 남김 */
-        PUT(HDRP(bp), PACK(freeSize - asize, 0));
-        PUT(FTRP(bp), PACK(freeSize - asize, 0));
-
-        void* alloc_bp = NEXT_BLK(bp);         // 뒤쪽이 할당 블록
-        PUT(HDRP(alloc_bp), PACK(asize, 1));
-        PUT(FTRP(alloc_bp), PACK(asize, 1));
-
-        insert_node(bp);                       // isrtSList → insert_node
-        return alloc_bp;
+    if (place_at_back(asize, left)) {
+        char *back = (char *)bp + left;
+        PUT(HDRP(back), asize | 1u);
+        mark_free(bp, left);
+        GET(HDRP(back + asize)) |= PREV_USED;
+        insert_node(bp);
+        return back;
     }
-    //그 외: 앞쪽 alloc / 뒤쪽 free (기존 방식)
-    else {
-        PUT(HDRP(bp), PACK(asize, 1));
-        PUT(FTRP(bp), PACK(asize, 1));
+    char *rest = (char *)bp + asize;
+    PUT(HDRP(bp), asize | PREV_FLAG(bp) | 1u);
+    PUT(HDRP(rest), left | PREV_USED);
+    PUT(FTRP(rest), left);
+    GET(HDRP(rest + left)) &= ~PREV_USED;
+    insert_node(rest);
+    return bp;
+}
 
-        void* nb = NEXT_BLK(bp);
-        PUT(HDRP(nb), PACK(freeSize - asize, 0));
-        PUT(FTRP(nb), PACK(freeSize - asize, 0));
-        insert_node(nb);                       // 뒤에 남은 free 삽입
+// 같은 크기의 요청이 반복되면 반환된 슬롯의 첫 바이트로 다음 빈 슬롯을 연결한다.
+// 슬랩 자체는 일반 할당 블록이며 모든 슬롯이 반환되면 병합할 수 있다.
+#define SLOT_COUNT 200u
+#define NO_SLOT 255u
+_Static_assert(SLOT_COUNT <= NO_SLOT, "slot index overflow");
+typedef struct Slab {
+    struct Slab *prev, *next;
+    unsigned short stride, capacity, live;
+    unsigned char used, next_free;
+} Slab;
 
-        return bp;
+_Static_assert(sizeof(Slab) % DSIZE == 0, "slab alignment");
+static Slab *slabs, *recent, *hot, *warm;
+static uintptr_t slab_low, slab_high;
+static int descending;
+static unsigned partial;  // 여유 슬롯이 있는 슬랩 개수
+static unsigned prior, older, repeats;
+
+
+static int owns(Slab *s, const void *p)
+{
+    return s && (uintptr_t)p - (uintptr_t)(s + 1) < (unsigned)s->stride * s->capacity;
+}
+
+static Slab *owner(void *p)
+{
+    if ((uintptr_t)p < slab_low || (uintptr_t)p >= slab_high) return NULL;
+    if (owns(recent, p)) return recent;
+    if (recent && owns(recent->prev, p)) return recent = recent->prev;
+    if (recent && owns(recent->next, p)) return recent = recent->next;
+    // 주소 내림차순이면 현재 슬랩의 끝보다 높은 주소는 이후에도 찾을 수 없다.
+    for (Slab *s = slabs; s; s = s->next) {
+        if ((uintptr_t)p < (uintptr_t)(s + 1)) continue;
+        if (owns(s, p)) return recent = s;
+        if (descending) break;
     }
+    return NULL;
+}
+
+static void *slot(Slab *s)
+{
+    unsigned i = s->next_free;
+    unsigned char *base = (unsigned char *)(s + 1);
+    if (i == NO_SLOT) i = s->used++;
+    else s->next_free = base[i * s->stride];
+    if (++s->live == s->capacity) --partial;
+    return base + i * s->stride;
+}
+
+static void *from_slab(unsigned stride)
+{
+    if (hot && hot->stride == stride && hot->live < hot->capacity) return slot(hot);
+    if (warm && warm->stride == stride && warm->live < warm->capacity) return slot(warm);
+    // 힙 끝에서 마지막 슬롯까지 채운 슬랩은 한 슬롯씩 늘린다.
+    Slab *s = slabs;
+    unsigned cap = stride > 2048 ? 20u : SLOT_COUNT;
+    if (s && s->stride == stride && s->live == s->capacity && s->capacity < cap &&
+        NEXT_BLK(s) == endp && (uintptr_t)(s + 1) + stride * s->capacity == (uintptr_t)(endp - DSIZE)) {
+        unsigned delta = stride;
+        if (mem_sbrk(delta) != (void *)-1) {
+            unsigned bytes = GET_SIZE(HDRP(s)) + delta;
+            endp += delta;
+            PUT(HDRP(s), bytes | PREV_FLAG(s) | 1u);
+            PUT(HDRP(endp), PREV_USED | 1u);
+            if ((uintptr_t)(endp - DSIZE) > slab_high) slab_high = (uintptr_t)(endp - DSIZE);
+            ++s->capacity;
+            ++partial;
+            return slot(s);
+        }
+    }
+    // 큰 슬롯은 mm_malloc에서 여유 슬롯과 일반 가용 블록을 이미 확인했다.
+    s = partial && stride <= 2048 ? slabs : NULL;
+    while (s && (s->stride != stride || s->live == s->capacity)) s = s->next;
+    if (!s) {
+        unsigned bytes = sizeof(Slab) + stride * SLOT_COUNT + DSIZE;
+        unsigned count = SLOT_COUNT;
+        void *bp = NULL;
+        if (stride <= 2048) {
+            bp = find_fit(bytes);
+            // 우선 절반 이상 채울 수 있는 공간을 찾고, 작은 구멍도 재사용한다.
+            if (!bp) bp = find_fit(sizeof(Slab) + stride * (SLOT_COUNT / 2) + DSIZE);
+            if (!bp) bp = find_fit(sizeof(Slab) + stride * 8u + DSIZE);
+        }
+        if (bp && GET_SIZE(HDRP(bp)) < bytes) {
+            count = (GET_SIZE(HDRP(bp)) - sizeof(Slab) - DSIZE) / stride;
+            bytes = sizeof(Slab) + stride * count + DSIZE;
+        }
+        if (bp) remove_node(bp);
+        else {
+            if (prior == older || stride > 2048) {
+                count = 1u;
+                bytes = sizeof(Slab) + stride * count + DSIZE;
+            }
+            unsigned need = bytes;
+            if (!PREV_FLAG(endp)) {
+                unsigned available = GET_SIZE(endp - DSIZE);
+                if (available >= need) {
+                    bp = endp - available;
+                    remove_node(bp);
+                } else {
+                    need -= available;
+                }
+            }
+            if (!bp) bp = extend_heap(need / WSIZE);
+            if (!bp) return NULL;
+        }
+        s = place(bp, bytes);
+        s->prev = NULL;
+        s->next = slabs;
+        if (slabs) slabs->prev = s;
+        if (slabs && (uintptr_t)s < (uintptr_t)slabs) descending = 0;
+        slabs = s;
+        s->stride = stride;
+        s->live = 0;
+        s->capacity = count;
+        ++partial;
+        uintptr_t lo = (uintptr_t)(s + 1), hi = lo + stride * count;
+        if (lo < slab_low) slab_low = lo;
+        if (hi > slab_high) slab_high = hi;
+        s->used = 0;
+        s->next_free = NO_SLOT;
+    }
+    if (!hot || hot->stride == stride || hot->live == hot->capacity) hot = s;
+    else warm = s;
+    return slot(s);
+}
+
+static void release_block(void *ptr)
+{
+    coalesce(ptr);
+}
+
+static void release_slot(Slab *s, void *ptr)
+{
+    unsigned i = ((char *)ptr - (char *)(s + 1)) / s->stride;
+    *(unsigned char *)ptr = s->next_free;
+    s->next_free = i;
+    if (s->live == s->capacity) ++partial;
+    if (--s->live) return;
+    --partial;
+    if (s == hot) hot = NULL;
+    if (s == warm) warm = NULL;
+    recent = s->prev;
+    if (s->next) s->next->prev = s->prev;
+    if (s->prev) s->prev->next = s->next;
+    else slabs = s->next;
+    if (!slabs) {
+        descending = 1;
+        slab_low = UINTPTR_MAX;
+        slab_high = 0;
+    }
+    release_block(s);
 }
 
 // mm_init: 힙 초기화
 int mm_init(void)
 {
-    /* segregated-list 헤드 공간을 힙에 확보 */
-    void *base = mem_sbrk(LISTS * sizeof(void *));
-    if ((long)base == -1) return -1;
-
-    heap_base = (char *)base;   /* 최초 sbrk가 곧 heap-lo 이므로 저장 */
-    /* 힙에 생긴 공간을 전역 포인터가 가리키도록 한다. */
+    first_list = NULL;
+    short_count = 0;
+    seg_list = &first_list;
+    endp = NULL;
+    descending = 1;
+    slabs = recent = hot = warm = NULL;
+    prior = older = repeats = partial = 0;
+    slab_low = UINTPTR_MAX;
+    slab_high = 0;
+    burst = resizing = holes = 0;
     uniform_bins = 0;
-    occupied = 0;
-    seg_list = (void **)base;
+    occupied = largest = space = pressure = 0;
+    // 정렬 패딩 뒤 에필로그에서 첫 블록의 앞 경계를 표시한다.
+    char *pro = mem_sbrk(DSIZE);
+    if (pro == (void *)-1) return -1;
+    origin = pro;
+    PUT(pro, PACK(0, 1));
+    PUT(pro + WSIZE, PREV_USED | 1u);
 
-    /* 모든 bin 헤드를 NULL 로 초기화 → 각 free-list 비어 있음 */
-    for (int i = 0; i < LISTS; i++){
-        seg_list[i] = NULL;
-    }
-
-    /* 2) prologue / epilogue 생성 */
-    char *pro = mem_sbrk(4 * WSIZE);
-    if ((long)pro == -1) return -1;
-
-    PUT(pro,              0);                 // padding
-    PUT(pro + WSIZE,      PACK(DSIZE, 1));    // prologue header
-    PUT(pro + 2*WSIZE,    PACK(DSIZE, 1));    // prologue footer
-    PUT(pro + 3*WSIZE,    PACK(0, 1));        // epilogue header
-    heap_lo = pro + 2*WSIZE;
-
-    /* 3) 초기 힙 확장 */
+    /* 초기 힙 확장 */
     void *initial = extend_heap(CHUNKSIZE / WSIZE);
     if (!initial) return -1;
     insert_node(initial);
@@ -307,19 +485,70 @@ int mm_init(void)
 // mm_malloc
 void* mm_malloc(size_t size)
 {
-    if (size == 0) return NULL;
+    if (!size || size > 0x7ffffff0u) return NULL;
 
-    size_t asize = ALIGN(size + DSIZE); /* header+footer 8B 포함 후 8B 정렬 */
+    size_t asize = ALIGN(size + WSIZE); /* 할당 시 헤더 4B만 포함 */
     if (asize < MINBLK) asize = MINBLK; /* 최소 블록 크기 보장 */
 
-    void* bp = find_fit(asize); /* 1) free‑list 에서 best fit 탐색 */
+    if (asize > largest) largest = asize;
+    // 최근 요청에서 큰 블록이 우세한지 포화 카운터로 추적한다.
+    if (asize >= 8192u) pressure += (pressure < 16u);
+    else if (pressure) --pressure;
+    if (asize > 1024) burst = 0;
+    else if (asize <= 96u && burst < 2u) ++burst;
+    // 큰 슬롯은 기존 가용 블록을 먼저 확인하고 탐색 결과를 재사용한다.
+    void *bp = NULL;
+    if (!resizing && asize <= 8192) {
+        unsigned stride = ALIGN(size);
+        if (stride > 2048 && partial) {
+            for (Slab *it = slabs; it; it = it->next)
+                if (it->stride == stride && it->live < it->capacity) return slot(it);
+        }
+        if (stride == prior || stride == older) {
+            if (repeats < 32) ++repeats;
+        } else {
+            repeats = 0;
+        }
+        older = prior;
+        prior = stride;
+        if (stride > 2048 && PREV_FLAG(endp) && repeats >= 3 && prior == older) {
+            bp = find_fit(asize);
+            if (!bp) {
+                void *p = from_slab(stride);
+                if (p) return p;
+            }
+        } else if (asize <= 520 && repeats >= (largest <= 1024 ? 6 : 32) && burst >= 2) {
+            void *p = from_slab(stride);
+            if (p) return p;
+        }
+    } else {
+        prior = older = repeats = 0;
+    }
+    if (!bp) bp = find_fit(asize);
+    // 빈 블록 하나당 640바이트의 비용을 더해 조각이 많을 때 힙 확장을 억제한다.
+    if (bp && pressure >= 8 && !resizing && asize >= 1024 &&
+        space + holes * 640u < (unsigned)(endp - origin) / 26u) {
+        unsigned candidate = GET_SIZE(HDRP(bp));
+        unsigned gap = candidate - asize;
+        if (gap > 544 && gap < largest && space / holes < 4608 &&
+            (char *)bp + candidate != endp) {
+            void *fresh = extend_heap(asize / WSIZE);
+            if (fresh) return place(fresh, asize);
+        }
+    }
     if (bp) {
         remove_node(bp);
     } else {
-        size_t base = CHUNKSIZE;
-        if (asize > CHUNKSIZE) base *= EXTEND_MULT;
-        size_t ext = (asize > base) ? asize : base;
-        if (!(bp = extend_heap(ext / WSIZE))) return NULL;
+        size_t base = asize > CHUNKSIZE ? CHUNKSIZE * EXTEND_MULT : CHUNKSIZE;
+        if (burst >= 2) base = largest <= 1024 ? BURST_BYTES : 21120u;
+        size_t need = asize;
+        if (!resizing && asize > 1024u && !PREV_FLAG(endp))
+            need -= GET_SIZE(endp - DSIZE);
+        if (resizing) base = asize <= 96 ? 48 : 256;
+        size_t ext = need > base ? need : base;
+        bp = extend_heap(ext / WSIZE);
+        if (!bp && ext > need) bp = extend_heap(need / WSIZE);
+        if (!bp) return NULL;
     }
 
     bp = place(bp, asize); /* 3) 블록 배치 */
@@ -331,10 +560,9 @@ void mm_free(void* ptr)
 {
     if (!ptr) return;
 
-    size_t sz = GET_SIZE(HDRP(ptr));
-    PUT(HDRP(ptr), PACK(sz, 0));
-    PUT(FTRP(ptr), PACK(sz, 0));
-    coalesce(ptr);
+    Slab *s = slabs ? owner(ptr) : NULL;
+    if (s) release_slot(s, ptr);
+    else release_block(ptr);
 }
 
 // mm_realloc
@@ -343,8 +571,20 @@ void* mm_realloc(void* ptr, size_t size)
     if (ptr == NULL)  return mm_malloc(size);
     if (size == 0) { mm_free(ptr); return NULL; }
 
+    if (size > 0x7ffffff0u) return NULL;
+    // 재할당이 있는 작업은 인접한 여유 공간을 보존한다.
+    resizing = 1;
+    Slab *s = slabs ? owner(ptr) : NULL;
+    if (s) {
+        if (size <= s->stride) return ptr;
+        void *p = mm_malloc(size);
+        if (!p) return NULL;
+        memcpy(p, ptr, s->stride);
+        release_slot(s, ptr);
+        return p;
+    }
     size_t oldsize = GET_SIZE(HDRP(ptr));
-    size_t asize = ALIGN(size + DSIZE);
+    size_t asize = ALIGN(size + WSIZE);
     if (asize < MINBLK) asize = MINBLK;
 
     // 현재 블록이 이미 충분
@@ -356,36 +596,33 @@ void* mm_realloc(void* ptr, size_t size)
         size_t combined = oldsize + GET_SIZE(HDRP(next_bp));
         if (combined >= asize) {
             remove_node(next_bp);
-            PUT(HDRP(ptr), PACK(combined, 1));
-            PUT(FTRP(ptr), PACK(combined, 1));
+            mark_used(ptr, combined);
             return ptr;
         }
     }
 
     // 앞쪽 free 블록과 병합
-    void* prev_bp = PREV_BLK(ptr);
-    if (!GET_ALLOC(HDRP(prev_bp))) {
+    void* prev_bp = PREV_FLAG(ptr) ? NULL : PREV_BLK(ptr);
+    if (prev_bp != NULL) {
         size_t combined = oldsize + GET_SIZE(HDRP(prev_bp));
         if (combined >= asize) {
             remove_node(prev_bp);
-            byte_move(prev_bp, ptr, oldsize - DSIZE);   /* 데이터 앞당기기 (header 앞 4B 포함 x) */
-            PUT(HDRP(prev_bp), PACK(combined, 1));
-            PUT(FTRP(prev_bp), PACK(combined, 1));
+            byte_move(prev_bp, ptr, oldsize - WSIZE);   /* 데이터 앞당기기 (header 앞 4B 포함 x) */
+            mark_used(prev_bp, combined);
             return prev_bp;
         }
     }
 
     // 앞·뒤 모두 free여서 세 블록 합치기
-    if (!GET_ALLOC(HDRP(prev_bp)) && !GET_ALLOC(HDRP(next_bp))) {
+    if (prev_bp != NULL && !GET_ALLOC(HDRP(next_bp))) {
         size_t combined = oldsize +
             GET_SIZE(HDRP(prev_bp)) +
             GET_SIZE(HDRP(next_bp));
         if (combined >= asize) {
             remove_node(prev_bp);
             remove_node(next_bp);
-            byte_move(prev_bp, ptr, oldsize - DSIZE);
-            PUT(HDRP(prev_bp), PACK(combined, 1));
-            PUT(FTRP(prev_bp), PACK(combined, 1));
+            byte_move(prev_bp, ptr, oldsize - WSIZE);
+            mark_used(prev_bp, combined);
             return prev_bp;
         }
     }
@@ -393,24 +630,7 @@ void* mm_realloc(void* ptr, size_t size)
     // 여전히 부족 → 새로 할당
     void* newptr = mm_malloc(size);
     if (!newptr) return NULL;
-    memcpy(newptr, ptr, oldsize - DSIZE);
+    memcpy(newptr, ptr, oldsize - WSIZE);
     mm_free(ptr);
     return newptr;
 }
-
-// DEBUG                                 
-// #ifdef DEBUG
-// static void mm_checkheap(int verbose)
-// {
-//     (void)verbose;
-//     char* bp = heap_lo;
-//     while (GET_SIZE(HDRP(bp)) > 0) {
-//         if (GET(HDRP(bp)) != GET(FTRP(bp))) {
-//             printf("[HEAP ERR] hdr(0x%x) != ftr(0x%x) at %p\n",
-//                 GET(HDRP(bp)), GET(FTRP(bp)), bp);
-//             exit(1);
-//         }
-//         bp = NEXT_BLK(bp);
-//     }
-// }
-// #endif
