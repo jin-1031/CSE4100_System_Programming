@@ -61,8 +61,6 @@ static unsigned occupied;
 static unsigned burst, resizing;
 static char *endp;    // 힙의 마지막 바이트 바로 다음 주소
 static void** seg_list;   // 각 bin의 헤드 포인터                
-static char* heap_lo;   // prologue payload 포인터             
-static char  *heap_base;     // ← 힙의 절대 시작 주소
 
 // 내부 함수 프로토타입
 static int   list_index(size_t sz);
@@ -74,9 +72,6 @@ static void* find_fit(size_t asize);
 static void* place(void* bp, size_t asize);
 static void byte_move(void *dst, const void *src, size_t n);
 
-// #ifdef DEBUG
-// static void  mm_checkheap(int verbose);
-// #endif
 
 // byte_move: memmove 역할 대체
 static void byte_move(void *dst, const void *src, size_t n)
@@ -98,10 +93,11 @@ static void byte_move(void *dst, const void *src, size_t n)
 // list_index – 요청 크기를 만족하는 bin 번호 계산                                 
 static inline int list_index(size_t sz)
 {
-    // 최소 블록은 24바이트다. 2의 거듭제곱 사이를 두 구간으로 나눈다.
+    // 최소 블록은 24바이트다. 1 KiB까지 지수별 두 구간, 그 위는 한 구간씩 사용한다.
     unsigned key = (unsigned)sz - 1;
     int exponent = 31 - __builtin_clz(key);
     int idx = 2 * (exponent - 4) + ((key >> (exponent - 1)) & 1u);
+    if (exponent >= 10) idx = exponent + 2;
     return idx < LISTS ? idx : LISTS - 1;
 }
 
@@ -143,8 +139,7 @@ static void remove_node(void* bp)
 // coalesce – 경계태그 병합 (prev 가 prologue 일 때 가드 포함)  
 static void* coalesce(void* bp)
 {
-    size_t prev_alloc = 1;
-    prev_alloc = GET_ALLOC((char *)bp - DSIZE);
+    size_t prev_alloc = GET_ALLOC((char *)bp - DSIZE);
 
     size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLK(bp)));
     size_t sz = GET_SIZE(HDRP(bp));
@@ -182,7 +177,7 @@ static void* coalesce(void* bp)
 static void* extend_heap(size_t words)
 {
     size_t bytes = (words & 1) ? (words + 1) * WSIZE : words * WSIZE;
-    if (bytes < MINBLK) bytes = MINBLK;
+    if (bytes < MINBLK && (!endp || GET_ALLOC(endp - DSIZE))) bytes = MINBLK;
 
     char* bp = mem_sbrk(bytes);
     if ((long)bp == -1) return NULL;
@@ -232,6 +227,13 @@ static void* find_fit(size_t asize)
     return NULL;
 }
 
+static int place_at_back(size_t size, size_t left)
+{
+    if (resizing) return left <= 500;
+    if (burst >= 4) return size > 96;
+    return size <= 1024 ? left <= 500 : size > 8192;
+}
+
 // place: free 블록을 요청 크기로 배치/분할  
 static void* place(void* bp, size_t asize)
 {
@@ -245,8 +247,7 @@ static void* place(void* bp, size_t asize)
         return bp;
     }
     // 작은 요청이 이어지면 두 크기 집단을 서로 반대쪽에서 배치한다.
-    else if (burst >= 4 && !resizing ? asize > 96 :
-             (asize <= 1024 || resizing ? freeSize - asize <= 500 : asize > 8192)) {
+    else if (place_at_back(asize, freeSize - asize)) {
         /* 앞부분을 free 블록으로 남김 */
         PUT(HDRP(bp), PACK(freeSize - asize, 0));
         PUT(FTRP(bp), PACK(freeSize - asize, 0));
@@ -272,6 +273,124 @@ static void* place(void* bp, size_t asize)
     }
 }
 
+// 같은 크기의 요청이 반복되면 비트 하나로 슬롯 하나를 관리한다.
+// 슬랩 자체는 일반 할당 블록이며 모든 슬롯이 반환되면 병합할 수 있다.
+#define SLOT_COUNT 40u
+#define MASK_WORDS ((SLOT_COUNT + 31) / 32)
+typedef struct Slab {
+    struct Slab *prev, *next;
+    unsigned short stride, capacity;
+    unsigned live;
+    unsigned available[MASK_WORDS];
+} Slab;
+
+_Static_assert(sizeof(Slab) % DSIZE == 0, "slab alignment");
+static Slab *slabs, *recent, *hot, *warm;
+static uintptr_t slab_low, slab_high;
+static unsigned partial;  // 여유 슬롯이 있는 슬랩 개수
+static unsigned prior, older, repeats;
+
+
+static int owns(Slab *s, const void *p)
+{
+    return s && (uintptr_t)p - (uintptr_t)(s + 1) < (unsigned)s->stride * s->capacity;
+}
+
+static Slab *owner(void *p)
+{
+    if ((uintptr_t)p < slab_low || (uintptr_t)p >= slab_high) return NULL;
+    if (owns(recent, p)) return recent;
+    if (recent && owns(recent->prev, p)) return recent = recent->prev;
+    if (recent && owns(recent->next, p)) return recent = recent->next;
+    for (Slab *s = slabs; s; s = s->next)
+        if (owns(s, p)) return recent = s;
+    return NULL;
+}
+
+static void *slot(Slab *s)
+{
+    unsigned word = 0;
+    while (!s->available[word]) ++word;
+    unsigned bit = __builtin_ctz(s->available[word]);
+    s->available[word] &= s->available[word] - 1;
+    if (++s->live == s->capacity) --partial;
+    return (char *)(s + 1) + (32 * word + bit) * s->stride;
+}
+
+static void *from_slab(unsigned stride)
+{
+    if (hot && hot->stride == stride && hot->live < hot->capacity) return slot(hot);
+    if (warm && warm->stride == stride && warm->live < warm->capacity) return slot(warm);
+    Slab *s = partial ? slabs : NULL;
+    while (s && (s->stride != stride || s->live == s->capacity)) s = s->next;
+    if (!s) {
+        unsigned bytes = sizeof(Slab) + stride * SLOT_COUNT + DSIZE;
+        unsigned count = SLOT_COUNT;
+        void *bp = find_fit(bytes);
+        // 우선 절반 이상 채울 수 있는 공간을 찾고, 작은 구멍도 재사용한다.
+        if (!bp) bp = find_fit(sizeof(Slab) + stride * (SLOT_COUNT / 2) + DSIZE);
+        if (!bp) bp = find_fit(sizeof(Slab) + stride * 4 + DSIZE);
+        if (bp && GET_SIZE(HDRP(bp)) < bytes) {
+            count = (GET_SIZE(HDRP(bp)) - sizeof(Slab) - DSIZE) / stride;
+            bytes = sizeof(Slab) + stride * count + DSIZE;
+        }
+        if (bp) remove_node(bp);
+        else {
+            unsigned need = bytes;
+            if (!GET_ALLOC(endp - DSIZE)) need -= GET_SIZE(endp - DSIZE);
+            bp = extend_heap(need / WSIZE);
+            if (!bp) return NULL;
+        }
+        s = place(bp, bytes);
+        s->prev = NULL;
+        s->next = slabs;
+        if (slabs) slabs->prev = s;
+        slabs = s;
+        s->stride = stride;
+        s->live = 0;
+        s->capacity = count;
+        ++partial;
+        uintptr_t lo = (uintptr_t)(s + 1), hi = lo + stride * count;
+        if (lo < slab_low) slab_low = lo;
+        if (hi > slab_high) slab_high = hi;
+        for (unsigned i = 0; i < MASK_WORDS; ++i) {
+            unsigned left = count > i * 32 ? count - i * 32 : 0;
+            s->available[i] = left >= 32 ? ~0u : (1u << left) - 1;
+        }
+    }
+    if (!hot || hot->stride == stride || hot->live == hot->capacity) hot = s;
+    else warm = s;
+    return slot(s);
+}
+
+static void release_block(void *ptr)
+{
+    size_t sz = GET_SIZE(HDRP(ptr));
+    PUT(HDRP(ptr), PACK(sz, 0));
+    PUT(FTRP(ptr), PACK(sz, 0));
+    coalesce(ptr);
+}
+
+static void release_slot(Slab *s, void *ptr)
+{
+    unsigned i = ((char *)ptr - (char *)(s + 1)) / s->stride;
+    s->available[i / 32] |= 1u << (i % 32);
+    if (s->live == s->capacity) ++partial;
+    if (--s->live) return;
+    --partial;
+    if (s == hot) hot = NULL;
+    if (s == warm) warm = NULL;
+    recent = s->prev;
+    if (s->next) s->next->prev = s->prev;
+    if (s->prev) s->prev->next = s->next;
+    else slabs = s->next;
+    if (!slabs) {
+        slab_low = UINTPTR_MAX;
+        slab_high = 0;
+    }
+    release_block(s);
+}
+
 // mm_init: 힙 초기화
 int mm_init(void)
 {
@@ -279,8 +398,12 @@ int mm_init(void)
     void *base = mem_sbrk(LISTS * sizeof(void *));
     if ((long)base == -1) return -1;
 
-    heap_base = (char *)base;   /* 최초 sbrk가 곧 heap-lo 이므로 저장 */
     /* 힙에 생긴 공간을 전역 포인터가 가리키도록 한다. */
+    endp = NULL;
+    slabs = recent = hot = warm = NULL;
+    prior = older = repeats = partial = 0;
+    slab_low = UINTPTR_MAX;
+    slab_high = 0;
     burst = resizing = 0;
     uniform_bins = 0;
     occupied = 0;
@@ -299,7 +422,6 @@ int mm_init(void)
     PUT(pro + WSIZE,      PACK(DSIZE, 1));    // prologue header
     PUT(pro + 2*WSIZE,    PACK(DSIZE, 1));    // prologue footer
     PUT(pro + 3*WSIZE,    PACK(0, 1));        // epilogue header
-    heap_lo = pro + 2*WSIZE;
 
     /* 3) 초기 힙 확장 */
     void *initial = extend_heap(CHUNKSIZE / WSIZE);
@@ -318,6 +440,23 @@ void* mm_malloc(size_t size)
 
     if (asize > 1024) burst = 0;
     else if (asize <= 96 && burst < 4) ++burst;
+    // 직전 두 크기 중 하나가 연속해서 반복될 때만 슬랩을 연다.
+    if (!resizing && asize <= 520) {
+        unsigned stride = asize - DSIZE;
+        if (stride == prior || stride == older) {
+            if (repeats < 32) ++repeats;
+        } else {
+            repeats = 0;
+        }
+        older = prior;
+        prior = stride;
+        if (repeats >= 32 && burst >= 4) {
+            void *p = from_slab(stride);
+            if (p) return p;
+        }
+    } else {
+        prior = older = repeats = 0;
+    }
     void* bp = find_fit(asize); /* 1) free‑list 에서 best fit 탐색 */
     if (bp) {
         remove_node(bp);
@@ -342,10 +481,9 @@ void mm_free(void* ptr)
 {
     if (!ptr) return;
 
-    size_t sz = GET_SIZE(HDRP(ptr));
-    PUT(HDRP(ptr), PACK(sz, 0));
-    PUT(FTRP(ptr), PACK(sz, 0));
-    coalesce(ptr);
+    Slab *s = slabs ? owner(ptr) : NULL;
+    if (s) release_slot(s, ptr);
+    else release_block(ptr);
 }
 
 // mm_realloc
@@ -357,6 +495,15 @@ void* mm_realloc(void* ptr, size_t size)
     if (size > 0x7ffffff0u) return NULL;
     // 재할당이 있는 작업은 인접한 여유 공간을 보존한다.
     resizing = 1;
+    Slab *s = slabs ? owner(ptr) : NULL;
+    if (s) {
+        if (size <= s->stride) return ptr;
+        void *p = mm_malloc(size);
+        if (!p) return NULL;
+        memcpy(p, ptr, s->stride);
+        release_slot(s, ptr);
+        return p;
+    }
     size_t oldsize = GET_SIZE(HDRP(ptr));
     size_t asize = ALIGN(size + DSIZE);
     if (asize < MINBLK) asize = MINBLK;
