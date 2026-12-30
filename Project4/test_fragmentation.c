@@ -113,12 +113,44 @@ static void check_large_slots(void)
     assert(!slabs && !partial && holes == 1);
 }
 
+// Reuse a lower address for a new slab. The older high slabs must remain visible.
+static void check_slab_order(void)
+{
+    static void *big[64], *small[80];
+    mem_reset_brk();
+    int rc = mm_init();
+    assert(rc == 0);
+    void *hole = mm_malloc(24576);
+    void *guard = mm_malloc(128);
+    assert(hole && guard);
+    for (unsigned i = 0; i < 64; ++i) {
+        big[i] = mm_malloc(3072);
+        assert(big[i]);
+    }
+    assert(descending && slabs && slabs->next);
+    mm_free(hole);
+    for (unsigned i = 0; i < 80; ++i) {
+        small[i] = mm_malloc(48);
+        assert(small[i]);
+    }
+    assert(!descending && owner(small[79]) == slabs);
+    recent = NULL;
+    assert(owner(big[63]) && !owner(guard));
+    check_space();
+    for (unsigned i = 0; i < 64; ++i) mm_free(big[i]);
+    for (unsigned i = 0; i < 80; ++i) mm_free(small[i]);
+    mm_free(guard);
+    check_space();
+    assert(!slabs && descending && holes == 1);
+}
+
 int main(void)
 {
     static void *blocks[128];
     mem_init();
     check_payload();
     check_large_slots();
+    check_slab_order();
     for (int pass = 0; pass < 3; ++pass) {
         mem_reset_brk();
         int rc = mm_init();
@@ -139,6 +171,13 @@ int main(void)
             assert(blocks[i] && seg_list != &first_list);
             check_space();
         }
+        int last = 0;
+        for (unsigned n = MINBLK; n <= 1048576; n += DSIZE) {
+            int idx = list_index(n);
+            assert(idx >= last && idx < LISTS);
+            last = idx;
+        }
+        assert(last == LISTS - 1);
         for (unsigned i = 0; i < 128; ++i) {
             mm_free(blocks[i * 53 % 128]);
             check_space();
