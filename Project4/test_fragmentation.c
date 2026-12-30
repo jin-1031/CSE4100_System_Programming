@@ -33,7 +33,7 @@ static void check_space(void)
             prev = b;
         }
     }
-    assert(nodes == count && listed == bytes && bytes == space);
+    assert(nodes == count && count == holes && listed == bytes && bytes == space);
     assert(mask == occupied && short_count == (bins == 1 ? count : 0));
 }
 
@@ -44,12 +44,19 @@ static void check_payload(void)
         mem_reset_brk();
         int rc = mm_init();
         assert(rc == 0);
-        void *left = mm_malloc(28);
-        unsigned char *mid = mm_malloc(28);
-        void *right = mm_malloc(28);
-        void *guard = mm_malloc(28);
-        assert(left && mid && right && guard);
-        assert(GET_SIZE(HDRP(mid)) == 32);
+        // Select physical neighbours independently of the split direction.
+        static void *allocated[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            allocated[i] = mm_malloc(28);
+            assert(allocated[i] && GET_SIZE(HDRP(allocated[i])) == 32);
+            for (unsigned j = i; j && (uintptr_t)allocated[j] < (uintptr_t)allocated[j - 1]; --j) {
+                void *tmp = allocated[j];
+                allocated[j] = allocated[j - 1];
+                allocated[j - 1] = tmp;
+            }
+        }
+        void *right = allocated[0], *left = allocated[2], *guard = allocated[3];
+        unsigned char *mid = allocated[1];
         assert(NEXT_BLK(mid) == left && NEXT_BLK(right) == (char *)mid);
         memset(mid, 0xa5, 28);
         if (mask & 1) mm_free(left);
@@ -68,11 +75,50 @@ static void check_payload(void)
     }
 }
 
+// Cross multiple large slabs and reuse slots before moving one into a regular block.
+static void check_large_slots(void)
+{
+    static unsigned char *p[83];
+    mem_reset_brk();
+    int rc = mm_init();
+    assert(rc == 0);
+    for (unsigned i = 0; i < 83; ++i) {
+        p[i] = mm_malloc(3072);
+        assert(p[i] && (uintptr_t)p[i] % DSIZE == 0);
+        memset(p[i], i, 3072);
+        check_space();
+    }
+    unsigned groups = 0;
+    for (Slab *s = slabs; s; s = s->next) {
+        assert(s->stride == 3072 && s->capacity <= 20);
+        ++groups;
+    }
+    assert(groups >= 4);
+    size_t before = mem_heapsize();
+    for (unsigned i = 5; i < 83; i += 3) mm_free(p[i]);
+    for (unsigned i = 5; i < 83; i += 3) {
+        p[i] = mm_malloc(3072);
+        assert(p[i] && mem_heapsize() == before);
+        memset(p[i], i, 3072);
+    }
+    assert(owner(p[8]));
+    p[8] = mm_realloc(p[8], 9216);
+    assert(p[8] && !owner(p[8]));
+    for (unsigned j = 0; j < 83; ++j) {
+        unsigned i = j * 37 % 83;
+        for (unsigned k = 0; k < 3072; ++k) assert(p[i][k] == i);
+        mm_free(p[i]);
+        check_space();
+    }
+    assert(!slabs && !partial && holes == 1);
+}
+
 int main(void)
 {
     static void *blocks[128];
     mem_init();
     check_payload();
+    check_large_slots();
     for (int pass = 0; pass < 3; ++pass) {
         mem_reset_brk();
         int rc = mm_init();
