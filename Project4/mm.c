@@ -20,9 +20,16 @@ team_t team = {
 // 매크로
 #define WSIZE       4               // word  = 4B                      
 #define DSIZE       8               // d-word = 8B (정렬 단위)         
-#define CHUNKSIZE   (1 << 10)       // 첫 힙 확장량 1 KiB              
+#ifndef CHUNKSIZE
+#define CHUNKSIZE 128
+#endif
 #define SPLIT_THRESH  (3 * DSIZE)   // 현재 자투리가 24B 이하면 split 안 함
-#define EXTEND_MULT   2 
+#ifndef EXTEND_MULT
+#define EXTEND_MULT 4
+#endif
+#if CHUNKSIZE < 24 || CHUNKSIZE % 8 != 0 || EXTEND_MULT < 1
+#error "Choose an aligned chunk of at least 24 bytes and a positive multiplier"
+#endif
 
 #define LISTS       18              // segregated bin 개수              
 #define MINBLK      24              // free 블록 최소 크기(헤더+푸터+ptr*2) 
@@ -282,7 +289,6 @@ void* mm_malloc(size_t size)
 
     void* bp = find_fit(asize); /* 1) free‑list 에서 best fit 탐색 */
     if (!bp) { /* 2) 실패 시 힙 확장 */
-        // size_t ext = (asize > CHUNKSIZE) ? asize : CHUNKSIZE;
         size_t base = CHUNKSIZE;
         if (asize > CHUNKSIZE) base *= EXTEND_MULT;
         size_t ext = (asize > base) ? asize : base;

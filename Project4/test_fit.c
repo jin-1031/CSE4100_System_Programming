@@ -17,16 +17,18 @@ int main(void)
     mem_init();
     int rc = mm_init();
     assert(rc == 0);
+    /* Keep all guards and test blocks in one extent regardless of growth policy. */
+    mm_free(block(4096));
 
     /* Total block sizes 72, 88 and 112 share a bin. 160 is in the next. */
     void *small = block(64);
-    block(16);
+    block(128);
     void *best = block(80);
-    block(16);
+    block(128);
     void *large = block(104);
-    block(16);
+    block(128);
     void *next = block(152);
-    block(16);
+    block(128);
 
     mm_free(best);
     mm_free(large);
