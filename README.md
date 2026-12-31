@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | [1. MyLib](Project1/README.md) | 명령어 해석, 연결 리스트·해시 테이블·비트맵 연산 | 정렬, 해시 삽입, 비트 설정 결과 확인 |
 | [2. MyShell](Project2/README.md) | 외부 명령 실행, 파이프 연결, 백그라운드 작업 및 시그널 처리 | 파이프라인, 작업 전환, 시그널 처리 등 회귀 시험 7개 통과 |
-| [3. Concurrent Stock Server](Project3/README.md) | 동일한 주식 거래 요청을 select와 스레드 풀로 처리 | 두 서버에서 클라이언트 간 보유 수량 변경과 초과 매수 거절 확인 |
+| [3. Concurrent Stock Server](Project3/README.md) | 동일한 주식 거래 요청을 select와 스레드 풀로 처리 | 동시 접속 75명, 조회 확률 33%에서 응답 후 대기 시간이 0ms일 때는 스레드 풀의 처리량이 약 2.5배, 1ms일 때는 select의 처리량이 약 1.9배 높았다. |
 | [4. Dynamic Memory Allocator](Project4/README.md) | 크기별 가용 리스트, 슬랩 할당, 인접 블록 병합 및 재할당 | 기본 입력 11개와 추가 입력 72개 통과. 호환 빌드에서 기본 입력 평균 공간 활용률 99.1707%, 성능 지수 100/100 |
 
 ## 실행 환경
